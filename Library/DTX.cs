@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using DtxCS.DataTypes;
@@ -10,12 +11,113 @@ namespace DtxCS
   /// </summary>
   public static class DTX
   {
-    /// <summary>
-    /// Parses a plaintext DTA given its bytes in a byte array. If an encoding tag is set, tries to use the correct encoding.
-    /// </summary>
-    /// <param name="dtaBytes"></param>
-    /// <returns></returns>
-    public static DataArray FromPlainTextBytes(byte[] dtaBytes)
+        /// <summary>
+        /// Returns a copy of a DTA with conditional directives resolved.
+        /// Symbols not included in defined Symbols are considered undefined.
+        /// </summary>
+        public static DataArray ResolveConditionals(DataArray dta, params string[] definedSymbols)
+        {
+            var symbols = new HashSet<string>(definedSymbols ?? new string[0]);
+            return ResolveConditionalsInArray(dta, symbols);
+        }
+
+        private static DataArray ResolveConditionalsInArray(DataArray source, HashSet<string> symbols)
+        {
+            DataArray result = source is DataCommand ? new DataCommand() :
+                              source is DataMacroDefinition ? new DataMacroDefinition() :
+                              new DataArray();
+
+            var states = new Stack<KeyValuePair<bool, bool>>();
+            bool active = true;
+
+            for (int i = 0; i < source.Children.Count; i++)
+            {
+                var node = source.Children[i];
+                var directive = node as DataDirective;
+                DataType type = 0;
+
+                if (directive != null)
+                {
+                    type = directive.Type;
+                }
+                else if (node != null)
+                {
+                    switch (node.Name)
+                    {
+                        case "#ifdef": type = DataType.IFDEF; break;
+                        case "#ifndef": type = DataType.IFNDEF; break;
+                        case "#else": type = DataType.ELSE; break;
+                        case "#endif": type = DataType.ENDIF; break;
+                    }
+                }
+
+                bool isConditional = type == DataType.IFDEF ||
+                                    type == DataType.IFNDEF ||
+                                    type == DataType.ELSE ||
+                                    type == DataType.ENDIF;
+
+                if (isConditional)
+                {
+                    if (type == DataType.IFDEF || type == DataType.IFNDEF)
+                    {
+                        string symbol = directive != null ? directive.Constant : null;
+
+                        if (directive == null)
+                        {
+                            if (++i >= source.Children.Count)
+                                throw new Exception("Missing symbol after conditional directive.");
+
+                            symbol = source.Children[i].Name;
+                        }
+
+                        bool defined = !string.IsNullOrEmpty(symbol) && symbols.Contains(symbol);
+                        bool branchActive = active && (type == DataType.IFDEF ? defined : !defined);
+
+                        states.Push(new KeyValuePair<bool, bool>(active, branchActive));
+                        active = branchActive;
+                    }
+                    else if (type == DataType.ELSE)
+                    {
+                        if (states.Count == 0)
+                            throw new Exception("#else without matching #ifdef or #ifndef.");
+
+                        var state = states.Pop();
+                        active = state.Key && !state.Value;
+
+                        states.Push(new KeyValuePair<bool, bool>(state.Key, true));
+                    }
+                    else if (type == DataType.ENDIF)
+                    {
+                        if (states.Count == 0)
+                            throw new Exception("#endif without matching #ifdef or #ifndef.");
+
+                        active = states.Pop().Key;
+                    }
+
+                    continue;
+                }
+
+                if (!active)
+                    continue;
+
+                var childArray = node as DataArray;
+                result.AddNode(childArray != null
+                    ? ResolveConditionalsInArray(childArray, symbols)
+                    : node);
+            }
+
+            if (states.Count > 0)
+                throw new Exception("Missing #endif for conditional directive.");
+
+            return result;
+        }
+
+        /// <summary>
+        /// Parses a plaintext DTA given its bytes in a byte array. If an encoding tag is set, tries to use the correct encoding.
+        /// </summary>
+        /// <param name="dtaBytes"></param>
+        /// <returns></returns>
+        public static DataArray FromPlainTextBytes(byte[] dtaBytes)
     {
       DataArray dta;
       try
